@@ -6,7 +6,9 @@
 # code, typed by you here; steamcmd keeps the login cached afterwards. Nothing else is downloaded or changed.
 set -eu
 O=~/.bo2-native/steam/download
-die(){ echo "❌ $*"; exit 1; }
+die(){ echo -e "❌ $*"; exit 1; }
+# A failed download of the pinned build is the one sign that Steam stopped serving it: ask the player to report it.
+report="If your account owns Black Ops II and this keeps failing, please report it (it helps every new player): https://github.com/adrbn/bo2-mac/issues/new?title=Pinned%20Steam%20build%20download%20failed"
 if ! command -v steamcmd >/dev/null; then
   command -v brew >/dev/null || die "Homebrew is needed to install steamcmd, Valve's command-line Steam: see https://brew.sh"
   echo "Installing steamcmd, Valve's command-line Steam: brew install --cask steamcmd"
@@ -30,8 +32,8 @@ for x in t6sp:202970/depot_202971:b0cd3b957dc0441a65706807171bd33220cfe104ee2762
          t6mp:202990/depot_202991:96db6f57835e954f20450018ec90b3537f40354ccc4a2326f7580e8dac7d5c9d \
          t6zm:212910/depot_212911:f6f7104af2bd0c2b931ea1e739969e85845e499affbf686144c6b490b344ab1e; do
   n=${x%%:*}.exe; p=${x#*:}; p=${p%%:*}; f="$C/MacOS/steamapps/content/app_$p/$n"
-  [ -f "$f" ] || die "Steam did not send $n: check the account name, that it owns Black Ops II, and the lines above"
-  [ "$(shasum -a 256 "$f" | cut -c1-64)" = "${x##*:}" ] || die "$n from Steam is not the expected build"
+  [ -f "$f" ] || die "Steam did not send $n: check the account name, that it owns Black Ops II, and the lines above.\n$report"
+  [ "$(shasum -a 256 "$f" | cut -c1-64)" = "${x##*:}" ] || die "$n from Steam is not the expected build.\n$report"
   cp "$f" "$O/$n" && echo "ok: $O/$n"
 done
 rm -rf "$C/MacOS/steamapps/content"
