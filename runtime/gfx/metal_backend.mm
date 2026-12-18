@@ -1280,6 +1280,28 @@ static void pipe_async_drain() {   // pump thread
             fprintf(stderr, "[gfx] pipeline FAILED vs=%08x ps=%08x: %s\n", d.vs, d.ps, d.why.c_str());
     }
 }
+// A new map's shaders are still compiling in the background when the map is first drawn, and a pipeline new in a match
+// takes a frame or two to build: their draws are skipped, and the very first launch showed a black sky and ground for
+// 7 s. So a frame that misses a draw is never shown: the screen keeps the last complete image (the loading screen while
+// a map loads, the previous frame in a match) while the game goes on. The longer first load is the price of a full scene.
+// [PRESENT] tenues= frames held back, trous= frames shown with a draw missing (pump thread; reset by present_report).
+static uint32_t g_frame_pending = 0;                      // draws of this frame waiting for their shader or pipeline
+static uint32_t g_win_held = 0, g_win_holes = 0;
+static bool shader_hold() {   // pump thread, at present time
+    static constexpr double kHoldMax = 60.0;   // never hold the screen longer than this, whatever is still building
+    static double since = 0;
+    if (g_frame_pending == 0) { since = 0; return false; }
+    const double now = CACurrentMediaTime();
+    if (since == 0) since = now;
+    if (now - since < kHoldMax) return true;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        fprintf(stderr, "[MSL-ASYNC] screen held %.0f s, still %zu shaders and %zu pipelines building: showing the frame\n",
+                kHoldMax, g_async_inflight.size(), g_pipe_pending.size());
+    }
+    return false;
+}
 // [PRESENT] cb_vides= : indices de CB que le shader DÉCLARE et que le dessin n'a pas remplis (cumul). Metal garde alors
 // le tampon du dessin précédent à cet indice ; D3D lirait le contenu du tampon lié (P772).
 uint64_t g_cb_vides = 0;
@@ -1849,6 +1871,7 @@ void encode_real_draw(id<MTLRenderCommandEncoder> enc2, RealDrawRec& r,
 
                 auto vsit = g_shader_rec.find(r.vs), psit = g_shader_rec.find(r.ps);
                 if (vsit == g_shader_rec.end() || psit == g_shader_rec.end()) {
+                    if (g_async_inflight.count(r.vs) || g_async_inflight.count(r.ps)) g_frame_pending++;
                     (g_real_skipped++, g_skip_why[0]++); return;
                 }
                 uint64_t key = ((uint64_t)r.vs << 32) ^ (uint64_t)r.ps ^
@@ -1857,7 +1880,7 @@ void encode_real_draw(id<MTLRenderCommandEncoder> enc2, RealDrawRec& r,
                                ((uint64_t)target_fmt * 0x9E3779B97F4A7C15ull) ^
                                (blend_key(r.blend) * 0xC2B2AE3D27D4EB4Full) ^
                                ((uint64_t)st_fmt * 0x94D049BB133111EBull);   // Invalid = 0: key unchanged
-                if (g_pipe_pending.count(key)) { (g_real_skipped++, g_skip_why[14]++); return; }
+                if (g_pipe_pending.count(key)) { (g_frame_pending++, g_real_skipped++, g_skip_why[14]++); return; }
                 id<MTLRenderPipelineState> pipe = nil;
                 auto pit = g_pipe_cache.find(key);
                 if (pit != g_pipe_cache.end()) pipe = pit->second;
@@ -2066,7 +2089,7 @@ void encode_real_draw(id<MTLRenderCommandEncoder> enc2, RealDrawRec& r,
                             g_pipe_async_done.push_back({ key, p, e ? [[e localizedDescription] UTF8String] : "?", vs, ps });
                         }];
                         g_win_pipes++; g_win_pipe_ms += (CACurrentMediaTime() - tp0) * 1000.0;
-                        (g_real_skipped++, g_skip_why[14]++); return;
+                        (g_frame_pending++, g_real_skipped++, g_skip_why[14]++); return;
                     }
                     pipe = [g_device newRenderPipelineStateWithDescriptor:pd error:&pe];
                     g_win_pipes++; g_win_pipe_ms += (CACurrentMediaTime() - tp0) * 1000.0;
@@ -4211,15 +4234,15 @@ static void present_report() {
                     "iv_med=%.1fms iv_p95=%.1fms iv_n=%zu svsTime=%u dessins=%zu "
                     "metal=%lluMo empreinte=%lluMo cumul_neufs=%llu cumul_affiches=%llu "
                     "texreg=%zu tex_rendues=%llu tex_attente=%zu tex_tard=%llu iv_max=%.1fms pipes=%u pipe_ms=%.1f "
-                    "msl_ms=%.1f cb_vides=%llu cpu_c=%.1f ventilo=%.0f visible=%d actif=%d\n",
+                    "msl_ms=%.1f tenues=%u trous=%u cb_vides=%llu cpu_c=%.1f ventilo=%.0f visible=%d actif=%d\n",
             now, (double)tv.tv_sec + (double)tv.tv_usec / 1e6, fen, so, sn, af, an, na,
             (double)sn / fen, (double)af / fen, med, p95, niv,
             win32_mem_read32(0x02c6f294u), g_hud_n, metal_mo, empreinte_mo,
             (unsigned long long)g_pst_cumul_neufs, (unsigned long long)g_pst_cumul_affiches,
             g_texreg.size(), (unsigned long long)g_texrel_rendues, attente,
             (unsigned long long)g_texrel_tard, ivmax, g_win_pipes, g_win_pipe_ms, g_win_msl_ms,
-            (unsigned long long)g_cb_vides, g_smc_cpu_c, g_smc_ventilo, g_fen_visible.load(), g_app_active.load());
-    g_win_pipes = 0; g_win_pipe_ms = g_win_msl_ms = 0;
+            g_win_held, g_win_holes, (unsigned long long)g_cb_vides, g_smc_cpu_c, g_smc_ventilo, g_fen_visible.load(), g_app_active.load());
+    g_win_pipes = 0; g_win_pipe_ms = g_win_msl_ms = 0; g_win_held = g_win_holes = 0;
     {   // Z-NATIF-20 : pochoir et ciseau de la fenetre. Les fenetres 1, 2, 4, 8… sortent meme a zero.
         static uint64_t nfen = 0;
         ++nfen;
@@ -4500,6 +4523,7 @@ extern "C" bool gfx_pump_once() {
 
         g_frames.fetch_add(1);
         g_present_fresh = false;      // [PRESENT] : pose a vrai plus bas seulement si l'image est neuve
+        g_frame_pending = 0;
 
         // 🪤 THIS PASS USED TO CLEAR, AND IT IS ENCODED *AFTER* THE ENGINE'S OWN
         // PASSES — so every frame the engine drew to the drawable was wiped by us,
@@ -6739,9 +6763,14 @@ extern "C" bool gfx_pump_once() {
                 usleep(50000);   // 20 Hz while nothing new is being produced
             if (last_change == 0.0) last_change = now_t;
         }
-        present_track(drawable, g_present_fresh);
+        const bool held = shader_hold();   // not presented: the layer keeps showing the last complete frame
+        if (held) g_win_held++;
+        else {
+            if (g_frame_pending) g_win_holes++;
+            present_track(drawable, g_present_fresh);
+        }
         if (g_ring_n) g_ring[g_ring_cur].cb = cb;   // P785 : ce CB lit le jeu courant
-        [cb presentDrawable:drawable];
+        if (!held) [cb presentDrawable:drawable];
         // Nothing read a command buffer's error: a pass Metal rejects would only show as a missing image.
         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
             if (b.status == MTLCommandBufferStatusError && ++g_cb_erreurs <= 8)
